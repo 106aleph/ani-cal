@@ -111,11 +111,14 @@ impl Client {
     pub fn new() -> Client {
         let cfg = config::get();
         Client {
-            agent: ureq::AgentBuilder::new()
-                .timeout(StdDuration::from_secs(60))
-                .redirects(5)
-                .user_agent(&cfg.syoboi_ua)
-                .build(),
+            // 4xx/5xx は応答として受け取り（Retry-After を読むため）、get() で振り分ける
+            agent: ureq::Agent::config_builder()
+                .timeout_global(Some(StdDuration::from_secs(60)))
+                .max_redirects(5)
+                .http_status_as_error(false)
+                .user_agent(cfg.syoboi_ua.as_str())
+                .build()
+                .into(),
             base: cfg.syoboi_base.clone(),
             interval: cfg.syoboi_interval_sec,
             last: None,
@@ -158,8 +161,41 @@ impl Client {
             let result = req.call();
             self.last = Some(Instant::now());
             match result {
-                Ok(resp) => {
-                    let body = match resp.into_string() {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    if !(200..300).contains(&status) {
+                        let ra = resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
+                        let _ = resp.body_mut().read_to_string(); // 本文は使わない
+                        if status == 429 || status == 503 {
+                            // 制限中: Retry-After に従う（無ければ長めに待つ）。以降の取得間隔も広げる
+                            backoff = if !ra.is_empty() && ra.chars().all(|c| c.is_ascii_digit()) {
+                                ra.parse::<u64>().unwrap_or(600).min(600) as f64
+                            } else {
+                                (30 * 2u64.pow(attempt)) as f64
+                            };
+                            self.interval = (self.interval * 2.0).max(3.0).min(15.0);
+                            warn!("syoboi", "syoboi rate limited ({}), wait {}s, interval -> {:.1}s", status, backoff as u64, self.interval);
+                            if backoff > config::get().syoboi_max_wait_sec as f64 {
+                                // 長時間の制限中は待ち続けず、この取得を失敗として終える（時間を置いて再実行）
+                                return Err(SyErr::Msg(format!(
+                                    "しょぼいカレンダーから制限されています（{}、約{}分後に再試行してください）",
+                                    status,
+                                    backoff as u64 / 60
+                                )));
+                            }
+                        } else if (400..500).contains(&status) && status != 408 {
+                            // 同じ要求を繰り返しても解決しないエラーは再試行しない
+                            return Err(SyErr::Msg(format!("HTTP {}: {}", status, cmd)));
+                        }
+                        last_err = format!("HTTP status {} for url ({})", status, self.base);
+                        backoff *= 1.0 + fastrand::f64() * 0.3; // 再試行の集中を避ける
+                        warn!("syoboi", "syoboi request failed ({}), retry in {:.0}s", last_err, backoff);
+                        if attempt < 4 {
+                            self.sleep(backoff)?;
+                        }
+                        continue;
+                    }
+                    let body = match resp.body_mut().read_to_string() {
                         Ok(b) => b,
                         Err(e) => {
                             last_err = format!("{}", e);
@@ -207,36 +243,6 @@ impl Client {
                         }
                     }
                     return Ok(body);
-                }
-                Err(ureq::Error::Status(status, resp)) => {
-                    if status == 429 || status == 503 {
-                        // 制限中: Retry-After に従う（無ければ長めに待つ）。以降の取得間隔も広げる
-                        let ra = resp.header("Retry-After").unwrap_or("").trim().to_string();
-                        backoff = if !ra.is_empty() && ra.chars().all(|c| c.is_ascii_digit()) {
-                            ra.parse::<u64>().unwrap_or(600).min(600) as f64
-                        } else {
-                            (30 * 2u64.pow(attempt)) as f64
-                        };
-                        self.interval = (self.interval * 2.0).max(3.0).min(15.0);
-                        warn!("syoboi", "syoboi rate limited ({}), wait {}s, interval -> {:.1}s", status, backoff as u64, self.interval);
-                        if backoff > config::get().syoboi_max_wait_sec as f64 {
-                            // 長時間の制限中は待ち続けず、この取得を失敗として終える（時間を置いて再実行）
-                            return Err(SyErr::Msg(format!(
-                                "しょぼいカレンダーから制限されています（{}、約{}分後に再試行してください）",
-                                status,
-                                backoff as u64 / 60
-                            )));
-                        }
-                    } else if (400..500).contains(&status) && status != 408 {
-                        // 同じ要求を繰り返しても解決しないエラーは再試行しない
-                        return Err(SyErr::Msg(format!("HTTP {}: {}", status, cmd)));
-                    }
-                    last_err = format!("HTTP status {} for url ({})", status, self.base);
-                    backoff *= 1.0 + fastrand::f64() * 0.3; // 再試行の集中を避ける
-                    warn!("syoboi", "syoboi request failed ({}), retry in {:.0}s", last_err, backoff);
-                    if attempt < 4 {
-                        self.sleep(backoff)?;
-                    }
                 }
                 Err(e) => {
                     last_err = format!("{}", e);

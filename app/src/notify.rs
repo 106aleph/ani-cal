@@ -175,24 +175,36 @@ fn send(sub: &Sub, payload: &Value, ttl: i64) -> Result<(), PushErr> {
     let body = encrypt(sub, payload.to_string().as_bytes()).map_err(PushErr::Other)?;
     let auth = vapid_header(&sub.endpoint).map_err(PushErr::Other)?;
     // リダイレクトは追わない（許可した Push サービスから、内部のアドレスなどへ飛ばされないように）
-    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10)).redirects(0).build();
+    // 3xx も、エラーにせず応答として受け取り、下で失敗として扱う
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .build()
+        .into();
     let r = agent
         .post(&sub.endpoint)
-        .set("Authorization", &auth)
-        .set("Content-Encoding", "aes128gcm")
-        .set("Content-Type", "application/octet-stream")
-        .set("TTL", &ttl.to_string())
+        .header("Authorization", &auth)
+        .header("Content-Encoding", "aes128gcm")
+        .header("Content-Type", "application/octet-stream")
+        .header("TTL", &ttl.to_string())
         // Urgency: high … 端末が省電力（Doze）中でも即時配信するよう Push サービスに要求する（時刻通知なので）
-        .set("Urgency", "high")
-        .send_bytes(&body);
+        .header("Urgency", "high")
+        .send(&body[..]);
     match r {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::Status(404, _)) | Err(ureq::Error::Status(410, _)) => Err(PushErr::Gone),
-        Err(ureq::Error::Status(code, resp)) => {
-            let text = resp.into_string().unwrap_or_default();
-            Err(PushErr::Other(format!("Push failed: {} {}", code, text.chars().take(200).collect::<String>())))
-        }
         Err(e) => Err(PushErr::Other(e.to_string())),
+        Ok(mut resp) => {
+            let code = resp.status().as_u16();
+            match code {
+                200..=299 => Ok(()),
+                404 | 410 => Err(PushErr::Gone),
+                _ => {
+                    let text = resp.body_mut().read_to_string().unwrap_or_default();
+                    Err(PushErr::Other(format!("Push failed: {} {}", code, text.chars().take(200).collect::<String>())))
+                }
+            }
+        }
     }
 }
 

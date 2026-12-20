@@ -80,16 +80,28 @@ impl Drop for Slot {
 
 /// Cloudflare の siteverify を呼ぶ（通信・応答の形に問題があれば Err）
 fn siteverify(secret: &str, token: &str, remoteip: Option<&str>) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).redirects(0).build();
+    // 4xx/5xx と 3xx は、エラーとして返す（http_status_as_error の既定のまま。リダイレクトは追わない）
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build()
+        .into();
     let mut form: Vec<(&str, &str)> = vec![("secret", secret), ("response", token)];
     if let Some(ip) = remoteip.filter(|ip| ip.parse::<std::net::IpAddr>().is_ok()) {
         form.push(("remoteip", ip));
     }
-    agent
+    let mut resp = agent
         .post(&config::get().turnstile_verify_url)
-        .send_form(&form)
+        .send_form(form.iter().copied())
+        .map_err(|e| e.to_string())?;
+    // リダイレクト（3xx）は追わず、失敗として扱う（ureq 2 の redirects(0) と同じ）
+    if resp.status().is_redirection() {
+        return Err(format!("unexpected redirect: {}", resp.status().as_u16()));
+    }
+    resp.body_mut()
+        .read_to_string()
         .map_err(|e| e.to_string())
-        .and_then(|r| r.into_string().map_err(|e| e.to_string()))
         .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
 }
 

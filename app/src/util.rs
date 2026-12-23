@@ -74,3 +74,8 @@ pub fn opt_f64(m: &serde_json::Map<String, Value>, k: &str) -> Result<Option<f64
 pub fn msg(detail: &str) -> Value {
     json!({ "detail": detail })
 }
+
+/// OS の乱数で埋める（鍵・トークン・ソルト用）。乱数が得られないときは、弱い値で続けずに止める
+pub fn random_fill(buf: &mut [u8]) {
+    getrandom::fill(buf).expect("OS の乱数を取得できません");
+}

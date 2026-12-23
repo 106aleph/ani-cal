@@ -5,12 +5,11 @@
 //! - 権限は admin / user の2種類。取得（今すぐ・期間指定・中断）とユーザー管理は admin のみ。
 use crate::util::*;
 use crate::{config, db, info, warn};
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use base64::Engine;
 use chrono::Duration;
-use hmac::{Hmac, Mac};
-use rand_core::{OsRng, RngCore};
+use hmac::{Hmac, KeyInit, Mac};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -80,16 +79,15 @@ fn sha256_hex(s: &str) -> String {
 
 fn random_token() -> String {
     let mut b = [0u8; 32];
-    OsRng.fill_bytes(&mut b);
+    random_fill(&mut b);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
 pub fn hash_password(pw: &str) -> Result<String, ApiErr> {
     let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
-    let salt = SaltString::encode_b64(&salt).map_err(|_| err(500, "internal error"))?;
+    random_fill(&mut salt);
     Argon2::default()
-        .hash_password(pw.as_bytes(), &salt)
+        .hash_password_with_salt(pw.as_bytes(), &salt)
         .map(|h| h.to_string())
         .map_err(|_| err(500, "internal error"))
 }
@@ -664,7 +662,7 @@ fn b32_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 fn hotp(secret: &[u8], counter: u64) -> u32 {
-    let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret).expect("HMAC は任意長の鍵を受け付ける");
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).expect("HMAC は任意長の鍵を受け付ける");
     mac.update(&counter.to_be_bytes());
     let h = mac.finalize().into_bytes();
     let o = (h[19] & 0xf) as usize;
@@ -727,7 +725,7 @@ pub fn totp_setup(body: &Value) -> ApiResult {
     }
     let name: String = conn.query_row("SELECT username FROM users WHERE id=?", [c.uid], |r| r.get(0))?;
     let mut raw = [0u8; 20];
-    OsRng.fill_bytes(&mut raw);
+    random_fill(&mut raw);
     let secret = b32_encode(&raw);
     conn.execute("UPDATE users SET totp_secret=?, totp_enabled=0, totp_last_step=0 WHERE id=?", params![secret, c.uid])?;
     let uri = format!("otpauth://totp/{0}:{1}?secret={2}&issuer={0}&algorithm=SHA1&digits=6&period=30", TOTP_ISSUER, name, secret);
@@ -833,7 +831,7 @@ const INVITE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 0/O・1/I
 
 fn new_invite_code() -> String {
     let mut b = [0u8; 16];
-    OsRng.fill_bytes(&mut b);
+    random_fill(&mut b);
     b.iter().map(|x| INVITE_ALPHABET[(*x as usize) % INVITE_ALPHABET.len()] as char).collect()
 }
 
@@ -1035,6 +1033,18 @@ mod tests {
     fn base32_roundtrip() {
         assert_eq!(b32_encode(b"12345678901234567890"), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
         assert_eq!(b32_decode("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap(), b"12345678901234567890");
+    }
+
+    #[test]
+    fn password_hash_from_argon2_0_5_still_verifies() {
+        // argon2 0.5 で作ったハッシュ（試験用のパスワード）。クレートを上げても、登録済みのユーザーがログインできること
+        let old = "$argon2id$v=19$m=19456,t=2,p=1$enmbz7jvb0CKqi7vtnElQQ$CfSiCF4pnyWS13YApSF5VojdYzSqjHC11sk59PajCvE";
+        assert!(verify_password("correct-horse-battery-1", old));
+        assert!(!verify_password("wrong-horse-battery-1", old));
+        // 新しく作るハッシュも、同じ方式・同じ強さのまま
+        let Ok(new) = hash_password("correct-horse-battery-1") else { panic!("ハッシュ化に失敗") };
+        assert!(new.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert!(verify_password("correct-horse-battery-1", &new));
     }
 }
 

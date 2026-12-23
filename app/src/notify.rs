@@ -12,10 +12,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use chrono::{Duration, NaiveDateTime};
 use hkdf::Hkdf;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::{sec1::ToSec1Point, Generate};
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use p256::{PublicKey, SecretKey};
-use rand_core::OsRng;
 use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -47,7 +46,7 @@ fn secret_key() -> &'static SecretKey {
     let sk = db::get_meta(&conn, "vapid_private")
         .and_then(|pem| SecretKey::from_pkcs8_pem(&pem).ok().or_else(|| SecretKey::from_sec1_pem(&pem).ok()))
         .unwrap_or_else(|| {
-            let sk = SecretKey::random(&mut OsRng);
+            let sk = SecretKey::generate();
             let pem = sk.to_pkcs8_pem(LineEnding::LF).expect("鍵の保存に失敗");
             db::set_meta(&conn, "vapid_private", pem.as_str());
             info!("notify", "generated a new VAPID key");
@@ -58,7 +57,7 @@ fn secret_key() -> &'static SecretKey {
 }
 
 fn public_bytes(sk: &SecretKey) -> Vec<u8> {
-    sk.public_key().to_encoded_point(false).as_bytes().to_vec()
+    sk.public_key().to_sec1_point(false).as_bytes().to_vec()
 }
 
 pub fn public_key() -> String {
@@ -115,13 +114,12 @@ struct Sub {
 }
 
 /// RFC 8291 aes128gcm でペイロードを暗号化する
-#[allow(deprecated)] // generic-array 0.14 の from_slice（aes-gcm 0.10 が要求）
 fn encrypt(sub: &Sub, payload: &[u8]) -> Result<Vec<u8>, String> {
     let ua_pub_bytes = b64_decode(&sub.p256dh).ok_or("p256dh が不正です")?;
     let auth = b64_decode(&sub.auth).ok_or("auth が不正です")?;
     let ua_pub = PublicKey::from_sec1_bytes(&ua_pub_bytes).map_err(|_| "p256dh が不正です".to_string())?;
-    let as_secret = SecretKey::random(&mut OsRng);
-    let as_pub = as_secret.public_key().to_encoded_point(false);
+    let as_secret = SecretKey::generate();
+    let as_pub = as_secret.public_key().to_sec1_point(false);
     let shared = p256::ecdh::diffie_hellman(as_secret.to_nonzero_scalar(), ua_pub.as_affine());
 
     let mut key_info = b"WebPush: info\0".to_vec();
@@ -133,7 +131,7 @@ fn encrypt(sub: &Sub, payload: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
 
     let mut salt = [0u8; 16];
-    getrandom_fill(&mut salt);
+    random_fill(&mut salt);
     let prk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     let mut cek = [0u8; 16];
     prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek).map_err(|e| e.to_string())?;
@@ -143,7 +141,7 @@ fn encrypt(sub: &Sub, payload: &[u8]) -> Result<Vec<u8>, String> {
     let mut plain = payload.to_vec();
     plain.push(0x02); // 最後（唯一）のレコードの区切り
     let cipher = Aes128Gcm::new_from_slice(&cek).map_err(|e| e.to_string())?;
-    let ct = cipher.encrypt(Nonce::from_slice(&nonce[..]), plain.as_slice()).map_err(|e| e.to_string())?;
+    let ct = cipher.encrypt(&Nonce::from(nonce), plain.as_slice()).map_err(|e| e.to_string())?;
 
     let mut body = Vec::with_capacity(21 + 65 + ct.len());
     body.extend_from_slice(&salt);
@@ -152,11 +150,6 @@ fn encrypt(sub: &Sub, payload: &[u8]) -> Result<Vec<u8>, String> {
     body.extend_from_slice(as_pub.as_bytes());
     body.extend_from_slice(&ct);
     Ok(body)
-}
-
-fn getrandom_fill(buf: &mut [u8]) {
-    use rand_core::RngCore;
-    OsRng.fill_bytes(buf);
 }
 
 /// RFC 8292 VAPID の Authorization ヘッダー値

@@ -54,6 +54,7 @@ enum ReadError {
     ExpectationFailed(HTTPVersion),
     /// chunked は受け付けない（411）
     LengthRequired(HTTPVersion),
+    TooManyRequests(HTTPVersion),
     ReadIoError(IoError),
 }
 
@@ -170,6 +171,12 @@ impl ClientConnection {
 
         self.header_deadline = None;
 
+        // 本文を受け取る前に、クライアントごとの枠を取る（本文を少しずつ送る要求も、数に入れる）
+        let peer = self.remote_addr.as_ref().ok().copied().flatten();
+        let Ok(client_slot) = crate::ClientSlot::acquire(peer, &headers) else {
+            return Err(ReadError::TooManyRequests(version));
+        };
+
         // building the writer for the request
         let writer = self.sink.next().unwrap();
 
@@ -178,7 +185,7 @@ impl ClientConnection {
         std::mem::swap(&mut self.next_header_source, &mut data_source);
 
         // building the next reader
-        let request = crate::request::new_request(
+        let mut request = crate::request::new_request(
             self.secure,
             method,
             path,
@@ -199,6 +206,8 @@ impl ClientConnection {
                 request::RequestCreationError::LengthRequired => ReadError::LengthRequired(version),
             }
         })?;
+
+        request.client_slot = client_slot;
 
         // return the request
         Ok(request)
@@ -259,6 +268,13 @@ impl Iterator for ClientConnection {
                 Err(ReadError::LengthRequired(ver)) => {
                     let writer = self.sink.next().unwrap();
                     let response = Response::new_empty(StatusCode(411));
+                    response.raw_print(writer, ver, &[], true, None).ok();
+                    return None; // 本文は読まずに、接続を閉じる
+                }
+
+                Err(ReadError::TooManyRequests(ver)) => {
+                    let writer = self.sink.next().unwrap();
+                    let response = Response::new_empty(StatusCode(429));
                     response.raw_print(writer, ver, &[], true, None).ok();
                     return None; // 本文は読まずに、接続を閉じる
                 }

@@ -485,6 +485,53 @@ fn limits() -> &'static Limits {
     })
 }
 
+/// 要求のヘッダから、プロキシの後ろにいる、実際のクライアントを調べる関数。
+/// None を返した要求（プロキシを通っていない要求など）には、クライアントごとの上限を掛けない
+pub type ClientKeyFn = fn(Option<std::net::SocketAddr>, &[Header]) -> Option<std::net::IpAddr>;
+static CLIENT_KEY: std::sync::OnceLock<ClientKeyFn> = std::sync::OnceLock::new();
+
+/// 同じクライアントが同時に処理させられる要求の数に、上限を付ける。どのヘッダを信用するかは、アプリが決める
+pub fn set_client_key(f: ClientKeyFn) {
+    let _ = CLIENT_KEY.set(f);
+}
+
+/// 処理中（ヘッダを読み終えてから、応答し終えるまで）の要求の、クライアントごとの枠。破棄すると返す
+pub(crate) struct ClientSlot(std::net::IpAddr);
+
+type ClientCounts = std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>;
+fn client_counts() -> &'static ClientCounts {
+    static C: std::sync::OnceLock<ClientCounts> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+impl ClientSlot {
+    /// Ok(None): 上限の対象外。Err: 上限を超えた
+    pub(crate) fn acquire(peer: Option<std::net::SocketAddr>, headers: &[Header]) -> Result<Option<ClientSlot>, ()> {
+        static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let Some(ip) = CLIENT_KEY.get().and_then(|f| f(peer, headers)) else { return Ok(None) };
+        let max = *MAX.get_or_init(|| env_limit("MAX_REQUESTS_PER_CLIENT", 16));
+        let mut m = client_counts().lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(ip).or_insert(0);
+        if *n >= max {
+            return Err(());
+        }
+        *n += 1;
+        Ok(Some(ClientSlot(ip)))
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let mut m = client_counts().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
 /// 接続を処理するスレッドが終わったときに、数を戻す
 struct ConnectionGuard {
     ip: Option<std::net::IpAddr>,

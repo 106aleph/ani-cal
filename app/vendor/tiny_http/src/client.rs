@@ -83,6 +83,7 @@ impl ClientConnection {
     }
 
     /// true if the connection is HTTPS
+    #[allow(dead_code)] // 使っていた分岐を無くした（PATCHES.md の 12）。上流との差分を小さく保つため、残しておく
     pub fn secure(&self) -> bool {
         self.secure
     }

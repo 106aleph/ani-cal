@@ -353,6 +353,17 @@ pub fn token_from_cookie_header(header: &str, secure: bool) -> Option<String> {
     header.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == want).map(|(_, v)| v.to_string())
 }
 
+/// 回数を数えるときの、接続元の単位。IPv4 はアドレスごと、IPv6 は /64 ごと。
+/// IPv6 では、1つの回線に /64 がまるごと割り当てられるので、アドレスごとに数えると、変えるだけで制限をやり直せてしまう
+fn client_net(client: &str) -> String {
+    use std::net::{IpAddr, Ipv6Addr};
+    match client.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V6(v6)) => format!("{}/64", Ipv6Addr::from(u128::from(v6) & !(u64::MAX as u128))),
+        Ok(v4) => v4.to_string(),
+        Err(_) => client.to_string(),
+    }
+}
+
 /// 同じ接続元からの要求を、一定時間あたりの回数で制限する（ログイン・登録の連打や、他人の端末を使った総当たりの抑止）。
 /// 超えたら false
 pub fn rate_ok(bucket: &str, client: &str, max: usize, window_sec: u64) -> bool {
@@ -370,7 +381,7 @@ pub fn rate_ok(bucket: &str, client: &str, max: usize, window_sec: u64) -> bool 
             }
         }
     }
-    let q = m.entry(format!("{}|{}", bucket, client)).or_default();
+    let q = m.entry(format!("{}|{}", bucket, client_net(client))).or_default();
     while q.front().is_some_and(|t| t.elapsed().as_secs() >= window_sec) {
         q.pop_front();
     }
@@ -388,9 +399,11 @@ static FAILS: Mutex<Option<HashMap<String, (u32, Instant)>>> = Mutex::new(None);
 /// - 「ユーザー名＋接続元」ごとに5回: 同じ端末からの総当たりを止める。別の端末の人が、本人を巻き込んでロックすることはない
 /// - 「ユーザー名」ごとに20回: 接続元を変えながらの総当たりの上限（接続元の判別を偽装されても効く）
 /// - 「接続元」ごとに30回: ユーザー名を変えながらの総当たり（パスワードスプレー）を止める。成功しても数えは戻らない
+/// 接続元は、IPv6 では /64 ごとに数える（`client_net`）。
 /// 先頭の2つだけ、成功すると数えを戻す（`&key[..2]`）
 fn limits(name: &str, client: &str) -> [(String, u32); 3] {
     let name: String = name.chars().take(64).collect();
+    let client = client_net(client);
     // キーの先頭に種類を付ける。入力されたユーザー名が、パスワード・認証コード用のキー（\0 で始まる）や、
     // ほかの種類のキーと、同じ文字列にならないようにする（ユーザー名は、未認証の相手が自由に決められる）
     [
@@ -1111,6 +1124,22 @@ mod policy_tests {
         }
         assert!(!rate_ok("t-bucket", "1.1.1.1", 3, 60));
         assert!(rate_ok("t-bucket", "2.2.2.2", 3, 60));
+    }
+
+    #[test]
+    fn ipv6_clients_are_counted_per_64() {
+        assert_eq!(client_net("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
+        assert_eq!(client_net("192.0.2.1"), "192.0.2.1");
+        assert_eq!(client_net("::ffff:192.0.2.1"), "192.0.2.1"); // IPv4 射影アドレスは IPv4 と同じ
+        assert_eq!(client_net(""), "");
+        // 同じ /64 の中でアドレスを変えても、制限は続く。別の /64 には影響しない
+        for i in 1..=3 {
+            assert!(rate_ok("t-v6", &format!("2001:db8:1:2::{}", i), 3, 60));
+        }
+        assert!(!rate_ok("t-v6", "2001:db8:1:2:ffff::9", 3, 60));
+        assert!(rate_ok("t-v6", "2001:db8:1:3::1", 3, 60));
+        assert_eq!(limits("bob", "2001:db8:1:2::1"), limits("bob", "2001:db8:1:2::2"));
+        assert_ne!(limits("bob", "2001:db8:1:2::1")[0], limits("bob", "2001:db8:1:3::1")[0]);
     }
 }
 

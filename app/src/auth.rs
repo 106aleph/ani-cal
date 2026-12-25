@@ -875,14 +875,22 @@ pub fn delete_invite(id: i64) -> ApiResult {
     Ok((204, Value::Null))
 }
 
+/// 招待コードの失敗の制限。接続元ごとの2つ（5回と、ログインの失敗と合わせて30回）だけで、全体の上限は付けない。
+/// 全体で数えると、でたらめなコードを送るだけで、だれでも全員の新規登録を止められてしまう。
+/// コードは32種類×16文字（80ビット）の乱数で、期限も7日なので、接続元を変えながらの総当たりでも当たらない
+fn invite_limits(client: &str) -> [(String, u32); 2] {
+    let [per_client, _all, ip] = limits("\u{0}invite", client);
+    [per_client, ip]
+}
+
 /// 招待コードでユーザーを登録し、そのままログインする。成功したら (ユーザー情報, セッショントークン)
 pub fn register(body: &Value, client: &str) -> Result<(Value, String), ApiErr> {
     let m = body_obj(body);
     let code = norm_code(&opt_str(&m, "code")?.unwrap_or_default());
     let name = opt_str(&m, "username")?.unwrap_or_default().trim().to_string();
     let pw = opt_str(&m, "password")?.unwrap_or_default();
-    // コードの総当たりを防ぐため、失敗が続いたら止める（接続元ごとと、全体の上限）
-    let key = limits("\u{0}invite", client);
+    // コードの総当たりを防ぐため、失敗が続いたら止める（接続元ごと）
+    let key = invite_limits(client);
     if let Some(s) = locked(&key) {
         return Err(err(429, format!("招待コードの入力に失敗した回数が多すぎます。{}分ほど待ってからやり直してください", s.div_ceil(60))));
     }
@@ -924,7 +932,7 @@ pub fn register(body: &Value, client: &str) -> Result<(Value, String), ApiErr> {
     let new_id = tx.last_insert_rowid();
     tx.execute("UPDATE invites SET used_by=? WHERE code=?", params![new_id, code])?;
     tx.commit()?;
-    clear_fails(&key[..2]);
+    clear_fails(&key[..1]);
     info!("auth", "user registered by invite: {} ({}) ip={}", clean(&name), role, clean(client));
     let token = create_session(&conn, new_id);
     Ok((me_json(&conn, new_id)?, token))
@@ -1087,6 +1095,13 @@ mod policy_tests {
                 assert!(!a[..2].contains(&k), "衝突: {:?}", k);
             }
         }
+    }
+
+    #[test]
+    fn invite_failures_do_not_lock_other_clients() {
+        // 別の接続元どうしで、共通の枠（全体の上限）を持たない
+        let (a, b) = (invite_limits("198.51.100.1"), invite_limits("203.0.113.1"));
+        assert!(a.iter().all(|(k, _)| b.iter().all(|(l, _)| k != l)), "{:?} {:?}", a, b);
     }
 
     #[test]

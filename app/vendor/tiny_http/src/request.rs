@@ -76,6 +76,9 @@ pub struct Request {
 
     // If Some, a message must be sent after responding
     notify_when_responded: Option<Sender<()>>,
+
+    // クライアントごとの枠。応答し終えて、この要求が破棄されるときに返す
+    pub(crate) client_slot: Option<crate::ClientSlot>,
 }
 
 struct NotifyOnDrop<R> {
@@ -252,6 +255,7 @@ where
         headers,
         body_length: content_length,
         notify_when_responded: None,
+        client_slot: None,
     })
 }
 

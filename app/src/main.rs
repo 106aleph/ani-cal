@@ -125,19 +125,34 @@ fn from_trusted_proxy(rq: &Request) -> bool {
     rq.remote_addr().map(|a| config::ip_in(&config::get().trusted_proxies, a.ip())).unwrap_or(false)
 }
 
-/// 失敗回数・回数制限のための接続元。
-/// 信頼するプロキシ（tailscale serve・cloudflared など）から来た要求だけ、X-Forwarded-For を使う。
-/// それ以外（インターネットから直接届いた要求）は、X-Forwarded-For を無視して、直接の接続元を使う。
+/// 信頼するプロキシ（tailscale serve・cloudflared など）から来た要求の、X-Forwarded-For にある接続元。
+/// それ以外（インターネットから直接届いた要求）は、X-Forwarded-For を無視して None。
 /// X-Forwarded-For は、クライアントが勝手に書き足せるので、プロキシが追記する**いちばん右**の値だけを信用する
-/// （左側は偽装できる）。右端が IP アドレスとして読めないときは、プロキシ自身のアドレスにする
+/// （左側は偽装できる）。右端が IP アドレスとして読めないときも None
+fn forwarded_ip(peer: Option<std::net::SocketAddr>, headers: &[Header]) -> Option<std::net::IpAddr> {
+    if !peer.is_some_and(|a| config::ip_in(&config::get().trusted_proxies, a.ip())) {
+        return None;
+    }
+    // ヘッダが複数あっても、最後に追記された値を見る
+    let last = headers.iter().rev().find(|h| h.field.equiv("X-Forwarded-For"))?;
+    last.value.as_str().rsplit(',').next()?.trim().parse().ok()
+}
+
+/// 同時に処理する要求の数を、クライアントごとに制限するための鍵。
+/// IPv6 は、1人が /64 をまるごと使えるので、/64 でまとめる
+fn inflight_key(peer: Option<std::net::SocketAddr>, headers: &[Header]) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv6Addr};
+    Some(match forwarded_ip(peer, headers)?.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !(u64::MAX as u128))),
+        v4 => v4,
+    })
+}
+
+/// 失敗回数・回数制限のための接続元。信頼するプロキシの後ろでは X-Forwarded-For の右端、それ以外は直接の接続元
 fn client_id(rq: &Request) -> String {
     let peer = rq.remote_addr().map(|a| a.ip());
-    if from_trusted_proxy(rq) {
-        // ヘッダが複数あっても、最後に追記された値を見る
-        let last = rq.headers().iter().filter(|h| h.field.equiv("X-Forwarded-For")).last().map(|h| h.value.as_str().to_string());
-        if let Some(ip) = last.and_then(|v| v.rsplit(',').next().and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())) {
-            return ip.to_string();
-        }
+    if let Some(ip) = forwarded_ip(rq.remote_addr().copied(), rq.headers()) {
+        return ip.to_string();
     }
     // 信頼しない接続元が X-Forwarded-For を付けてきたら、プロキシの設定漏れかもしれないので、一度だけ知らせる
     // （プロキシが別のホストにあるのに TRUSTED_PROXIES に入れていないと、接続元がすべてプロキシの住所になり、Cookie の Secure も付かない）
@@ -512,6 +527,7 @@ fn main() {
     std::thread::Builder::new().name("warm".into()).spawn(api::warm_catalog).ok(); // 作品一覧の集計を先に作る
     notify::start();
 
+    tiny_http::set_client_key(inflight_key);
     let listener = std::net::TcpListener::bind(&cfg.bind).unwrap_or_else(|e| panic!("{} で待ち受けできません: {}", cfg.bind, e));
     set_socket_timeouts(&listener, SOCKET_TIMEOUT_SEC);
     keep_accepting(&listener);
@@ -533,5 +549,28 @@ fn main() {
     }
     for w in workers {
         let _ = w.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inflight_key_uses_only_trusted_forwarded_ip() {
+        let key = |peer: &str, xff: &[&str]| {
+            let hs: Vec<Header> = xff.iter().map(|v| header("X-Forwarded-For", v)).collect();
+            inflight_key(Some(peer.parse().unwrap()), &hs).map(|ip| ip.to_string())
+        };
+        // 信頼するプロキシ（既定はループバック）からは、最後のヘッダの右端
+        assert_eq!(key("127.0.0.1:1", &["1.1.1.1, 8.8.8.8"]).as_deref(), Some("8.8.8.8"));
+        assert_eq!(key("127.0.0.1:1", &["1.1.1.1", "8.8.8.8"]).as_deref(), Some("8.8.8.8"));
+        // IPv6 は /64 でまとめる。IPv4 射影アドレスは IPv4 として扱う
+        assert_eq!(key("127.0.0.1:1", &["2001:db8:1:2:3:4:5:6"]).as_deref(), Some("2001:db8:1:2::"));
+        assert_eq!(key("127.0.0.1:1", &["::ffff:8.8.8.8"]).as_deref(), Some("8.8.8.8"));
+        // プロキシを通っていない・読めない要求は、対象外
+        assert_eq!(key("127.0.0.1:1", &[]), None);
+        assert_eq!(key("127.0.0.1:1", &["unknown"]), None);
+        assert_eq!(key("203.0.113.7:1", &["8.8.8.8"]), None);
     }
 }

@@ -11,7 +11,7 @@ ng()  { echo "  FAIL $1"; FAIL=1; }
 chk() { if [ "$2" = "$3" ]; then ok "$1"; else ng "$1 (期待: $3 / 実際: $2)"; fi; }
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
-MAX_CONNECTIONS_PER_IP=8 DB_PATH=$DIR/a.db BIND=0.0.0.0:$PORT REQUIRE_2FA=off SYNC_INTERVAL_HOURS=0 SYNC_ON_STARTUP=false \
+MAX_CONNECTIONS_PER_IP=8 MAX_REQUESTS_PER_CLIENT=4 DB_PATH=$DIR/a.db BIND=0.0.0.0:$PORT REQUIRE_2FA=off SYNC_INTERVAL_HOURS=0 SYNC_ON_STARTUP=false \
   SYOBOI_UA_URL=https://example.com TRUSTED_PROXIES=127.0.0.1 ALLOWED_HOSTS=cal.example.com "$BIN" >"$DIR/log" 2>&1 &
 PID=$!
 for _ in $(seq 1 50); do curl -s "$B/api/health" >/dev/null && break; sleep 0.2; done
@@ -118,6 +118,16 @@ else
 fi
 wait $DRIPH
 chk "ヘッダを15秒近く送り続けた接続は、期限（10秒）で切れる" "$(awk -v m="$(cat "$DIR/drip_ms")" 'BEGIN{print (m<1500)?"closed":"open"}')" closed
+
+echo "P-2 プロキシの後ろの1クライアントが、本文を少しずつ送る要求で、全員の接続枠を埋められない"
+X=(-H 'Host: cal.example.com')
+HOLD=(); for _ in 1 2 3 4; do ( exec 6<>/dev/tcp/127.0.0.1/$PORT; printf "POST /api/auth/login HTTP/1.1\r\nHost: cal.example.com\r\nX-Forwarded-For: 8.8.8.8\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{" >&6; sleep 5 ) & HOLD+=($!); sleep 0.3; done # 一斉に張ると、tiny_http が処理を始めるのが遅れることがあるので、間隔を空ける
+sleep 1
+chk "上限（4件）を超えた、同じクライアントの要求は 429" "$(code -m 3 "${X[@]}" -H 'X-Forwarded-For: 8.8.8.8' $B/api/health)" 429
+chk "その間も、ほかのクライアントは使える"             "$(code -m 3 "${X[@]}" -H 'X-Forwarded-For: 9.9.9.9' $B/api/health)" 200
+chk "左側を偽装しても、右端で数える"                   "$(code -m 3 "${X[@]}" -H 'X-Forwarded-For: 9.9.9.9, 8.8.8.8' $B/api/health)" 429
+wait "${HOLD[@]}"; sleep 1
+chk "終わったら、枠は返る"                             "$(code -m 3 "${X[@]}" -H 'X-Forwarded-For: 8.8.8.8' $B/api/health)" 200
 
 echo "R-2 取得データの話が範囲外の値でも、ほかの項目だけを直せる"
 sqlexec() { if command -v sqlite3 >/dev/null; then sqlite3 "$DIR/a.db" "$1"; elif command -v python3 >/dev/null; then python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit()" "$DIR/a.db" "$1"; else return 1; fi; }

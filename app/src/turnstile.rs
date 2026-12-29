@@ -109,9 +109,17 @@ fn has_code(v: &Value, code: &str) -> bool {
     v["error-codes"].as_array().is_some_and(|a| a.iter().any(|c| c.as_str() == Some(code)))
 }
 
+/// トークンが取られたページのホスト名（`got`）が、このサイトのものか。
+/// この要求の Host と同じか、ALLOWED_HOSTS にあるものだけを認める。
+/// localhost / 127.0.0.1 で取られたトークンは、要求の Host もそれと同じとき（サーバーと同じ機械などから開いたとき。
+/// `host_allowed` で確認済み）だけ通る。無条件に認めると、だれでも自分の機械で取ったトークンを、公開側のログインに使える
+fn hostname_ok(got: &str, host: &str, allowed: &[String]) -> bool {
+    !got.is_empty() && (got == host || allowed.iter().any(|a| a == got))
+}
+
 /// ログイン・登録の本文にある `turnstile`（確認トークン）を検証する。無効な設定なら何もしない。
 /// 失敗したときは通さない（Cloudflare に届かないときも同じ）。
-/// `host`: この要求の Host（ポートなし・小文字）。ALLOWED_HOSTS が未設定のときは、これと照合する
+/// `host`: この要求の Host（ポートなし・小文字）。トークンが取られたホスト名と照合する
 pub fn check(body: &Value, client: &str, host: &str) -> Result<(), ApiErr> {
     let Some(k) = keys() else { return Ok(()) };
     let token = opt_str(&body_obj(body), "turnstile").ok().flatten().unwrap_or_default();
@@ -132,15 +140,9 @@ pub fn check(body: &Value, client: &str, host: &str) -> Result<(), ApiErr> {
         warn!("auth", "turnstile rejected: ip={} codes={}", auth::clean(client), auth::clean(&resp["error-codes"].to_string()));
         return Err(err(400, "Botプロテクションの確認に失敗しました。もう一度お試しください"));
     }
-    // 別のサイトで取られたトークンの使い回しを防ぐ（ALLOWED_HOSTS があるときだけ照合できる）
-    // ALLOWED_HOSTS があればそれと、無ければ、この要求の Host と照合する
-    let allowed = &config::get().allowed_hosts;
+    // 別のサイトで取られたトークンの使い回しを防ぐ
     let got = resp["hostname"].as_str().unwrap_or("").to_lowercase();
-    let good = if allowed.is_empty() {
-        !host.is_empty() && got == host
-    } else {
-        allowed.contains(&got) || got == "127.0.0.1" || got == "localhost"
-    };
+    let good = hostname_ok(&got, host, &config::get().allowed_hosts);
     if !good {
         warn!("auth", "turnstile hostname mismatch: ip={} widget_host={} request_host={}", auth::clean(client), auth::clean(&got), auth::clean(host));
         return Err(err(400, "Botプロテクションの確認に失敗しました。もう一度お試しください"));
@@ -256,5 +258,28 @@ pub fn cli(args: &[String]) -> i32 {
             eprintln!("不明なコマンド: {}", cmd);
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hostname_ok;
+
+    #[test]
+    fn token_hostname_must_belong_to_this_site() {
+        let allowed = ["cal.example.com".to_string(), "cal2.example.com".to_string()];
+        assert!(hostname_ok("cal.example.com", "cal.example.com", &allowed));
+        assert!(hostname_ok("cal2.example.com", "cal.example.com", &allowed)); // どちらも、このサイトのホスト名
+        // ローカルで取ったトークンは、ローカルで開いたときだけ
+        assert!(hostname_ok("localhost", "localhost", &allowed));
+        assert!(hostname_ok("127.0.0.1", "127.0.0.1", &allowed));
+        assert!(!hostname_ok("localhost", "cal.example.com", &allowed));
+        assert!(!hostname_ok("127.0.0.1", "cal.example.com", &allowed));
+        assert!(!hostname_ok("evil.example", "cal.example.com", &allowed));
+        // ALLOWED_HOSTS が未設定なら、要求の Host とだけ照合する
+        assert!(hostname_ok("cal.example.com", "cal.example.com", &[]));
+        assert!(!hostname_ok("localhost", "cal.example.com", &[]));
+        // ホスト名が返ってこない応答は通さない
+        assert!(!hostname_ok("", "", &[]));
     }
 }

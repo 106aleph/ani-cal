@@ -331,17 +331,14 @@ impl Server {
                         tasks_pool.spawn(Box::new(move || {
                             let _guard = &guard;
                             if let Some(client) = client.take() {
-                                // Synchronization is needed for HTTPS requests to avoid a deadlock
-                                if client.secure() {
+                                // 前の要求に応答し終えるまで、次の要求を読まない（1接続につき、処理待ちは1件まで）。
+                                // 元は、HTTPS のときだけだった。HTTP では、応答を読まずに要求を送り続ける相手が、
+                                // 上限の無い処理待ちの列にいくらでも積めて、メモリを使い切れた
+                                for rq in client {
+                                    // 要求ごとに作る。通知なしで要求が捨てられても（処理中の panic など）、送り手が消えて、待ちが解ける
                                     let (sender, receiver) = mpsc::channel();
-                                    for rq in client {
-                                        messages.push(rq.with_notify_sender(sender.clone()).into());
-                                        receiver.recv().unwrap();
-                                    }
-                                } else {
-                                    for rq in client {
-                                        messages.push(rq.into());
-                                    }
+                                    messages.push(rq.with_notify_sender(sender).into());
+                                    let _ = receiver.recv();
                                 }
                             }
                         }));

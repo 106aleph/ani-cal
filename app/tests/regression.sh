@@ -150,4 +150,22 @@ t=$(curl -s -o /dev/null -m 3 -w '%{time_total}' $B/api/health)
 chk "upgrade 16 接続の間も、1秒以内に応答する" "$(awk -v t="$t" 'BEGIN{print (t<1.0)?"fast":"slow"}')" fast
 wait "${UP[@]}"
 
+echo "P-1 応答を読まずに要求を送り続ける（パイプライン）接続が、メモリを使い切らず、ワーカーも占有しない"
+exec 5<>/dev/tcp/127.0.0.1/$PORT
+for i in 1 2 3; do printf "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n$([ $i = 3 ] && echo 'Connection: close\r\n')\r\n"; done >&5
+chk "まとめて送った3つの要求には、3つとも応答する" "$(timeout 5 cat <&5 | grep -ao 'HTTP/1.1 200' | wc -l)" 3; exec 5>&-
+if [ -r /proc/$PID/status ]; then
+  rss() { awk '/^VmRSS/{print int($2/1024)}' /proc/$PID/status; }
+  before=$(rss)
+  ( exec 5<>/dev/tcp/127.0.0.1/$PORT; timeout 5 yes "$(printf 'GET /static/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r')" >&5 ) 2>/dev/null &
+  PIPE=$!
+  sleep 4
+  t=$(curl -s -o /dev/null -m 3 -w '%{time_total}' $B/api/health); grown=$(( $(rss) - before ))
+  chk "攻撃中も、1秒以内に応答する" "$(awk -v t="$t" 'BEGIN{print (t<1.0)?"fast":"slow"}')" fast
+  chk "メモリの増加は 64MB 未満（実際: ${grown}MB）" "$([ $grown -lt 64 ] && echo small || echo large)" small
+  wait $PIPE
+else
+  echo "  skip メモリの確認（/proc が無い）"
+fi
+
 [ $FAIL = 0 ] && echo "すべて通りました" || { echo "失敗があります"; exit 1; }
